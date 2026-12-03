@@ -61,18 +61,36 @@ Untuk menampilkan bantuan:
 go run . --help
 ```
 
-## Build Linux x86_64
+## Build Windows dan Linux
 
-Dari PowerShell di Windows:
+GitHub Actions otomatis menjalankan tes lalu membangun executable Windows x86_64
+dan Linux x86_64 pada setiap push, pull request, atau saat workflow dijalankan
+manual. Unduh file dari bagian **Artifacts** pada halaman run GitHub Actions:
+
+- `backup-uploader-windows-amd64`: `backup-uploader-windows-amd64.exe`
+- `backup-uploader-linux-amd64`: `backup-uploader-linux-amd64`
+
+Untuk build lokal di Windows dengan PowerShell:
 
 ```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+$env:GOOS = "windows"
+$env:GOARCH = "amd64"
+$env:CGO_ENABLED = "0"
+go build -o build/backup-uploader-windows-amd64.exe .
+```
+
+Untuk build Linux x86_64 dari PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
 $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
-go build -o backup-uploader-linux-amd64 .
+go build -o build/backup-uploader-linux-amd64 .
 ```
 
-`amd64` adalah target Go untuk Linux x86_64. Setelah menyalin binary ke server:
+Setelah menyalin binary Linux ke server:
 
 ```bash
 chmod +x backup-uploader-linux-amd64
