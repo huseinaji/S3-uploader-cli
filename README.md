@@ -63,9 +63,10 @@ go run . --help
 
 ## Build Windows dan Linux
 
-GitHub Actions otomatis menjalankan tes lalu membangun executable Windows x86_64
-dan Linux x86_64 pada setiap push, pull request, atau saat workflow dijalankan
-manual. Unduh file dari bagian **Artifacts** pada halaman run GitHub Actions:
+GitHub Actions berjalan hanya pada push ke branch `main`. Setelah tes lulus,
+workflow membuat tag versi otomatis (awalan `v`, versi awal `v1.0.0`, default
+bump `patch`), lalu membangun executable Windows x86_64 dan Linux x86_64.
+Unduh file dari bagian **Artifacts** pada halaman run GitHub Actions:
 
 - `backup-uploader-windows-amd64`: `backup-uploader-windows-amd64.exe`
 - `backup-uploader-linux-amd64`: `backup-uploader-linux-amd64`
