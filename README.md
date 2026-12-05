@@ -4,12 +4,11 @@ CLI Go untuk mengunggah file backup ke object storage yang kompatibel dengan S3.
 
 ## Struktur kode
 
-- `main.go`: entry point, parsing flag, pemuatan `.env`, dan inisialisasi storage.
-- `cmd/uploader/`: alur upload, pemindaian file/direktori, skip object yang sudah ada, upload paralel, serta kebijakan cleanup backup lama.
-- `cmd/storage/`: operasi dasar S3-compatible seperti upload, cek keberadaan object, list object, dan delete object.
-- Cleanup menerima interface storage melalui parameter sehingga kebijakan umur backup dapat diuji dengan fake storage tanpa koneksi S3.
-- `cmd/uploader/uploader_test.go`: tes alur upload dan cleanup dengan fake storage (tanpa koneksi S3).
-- `cmd/storage/object_exists_test.go`: tes pengecekan keberadaan object.
+- `cmd/backup-uploader/main.go`: entry point, penanganan interrupt, dan exit code.
+- `internal/cli/`: definisi command Cobra, flag, pemuatan `.env`, dan wiring dependency.
+- `internal/uploader/`: use case upload, pemindaian file/direktori, concurrency terbatas, serta cleanup.
+- `internal/storage/`: adapter AWS SDK untuk operasi S3-compatible.
+- Tes use case memakai fake storage; tes CLI dapat menyuntikkan factory storage dan fungsi upload.
 
 ## Fitur
 
@@ -17,9 +16,9 @@ CLI Go untuk mengunggah file backup ke object storage yang kompatibel dengan S3.
 - Upload beberapa file secara paralel.
 - Isi direktori yang dipilih disimpan di bawah `--prefix`; nama direktori pilihan tidak ditambahkan ke object key.
 - Melewati file jika object dengan key yang sama sudah ada di bucket.
-- Setelah semua upload berhasil, menghapus object di bawah prefix yang lebih lama dari 7 hari.
+- Cleanup bersifat opt-in melalui `--cleanup`; retensi default-nya 7 hari.
 
-> **Perhatian:** cleanup otomatis dapat menghapus backup lama. Pastikan prefix dan bucket benar sebelum menjalankan upload.
+> **Perhatian:** cleanup dapat menghapus object lama dalam prefix yang dipilih. Gunakan prefix khusus untuk backup aplikasi ini.
 
 ## Konfigurasi
 
@@ -37,14 +36,21 @@ Jangan commit file `.env` atau membagikan kredensialnya. Di server, simpan krede
 
 ## Penggunaan
 
-Flag global harus ditulis sebelum command:
+Contoh penggunaan Cobra:
 
 ```powershell
-go run . --env-file .env --prefix db_backup upload .\backup.sql.gz
-go run . --env-file .env --prefix db_backup upload .\backup-folder
-go run . --env-file .env --prefix db_backup upload .\first.sql.gz .\second.sql.gz
+go run ./cmd/backup-uploader --env-file .env upload --prefix db_backup .\backup.sql.gz
+go run ./cmd/backup-uploader --env-file .env upload --prefix db_backup .\backup-folder
+go run ./cmd/backup-uploader --env-file .env upload --prefix db_backup .\first.sql.gz .\second.sql.gz
 ```
 
+Cleanup lama harus diminta secara eksplisit:
+
+```powershell
+go run ./cmd/backup-uploader --env-file .env upload --prefix db_backup --cleanup --retention-days 7 .\backup-folder
+```
+
+Flag upload lainnya: `--concurrency` membatasi jumlah upload paralel (default 4).
 Pada Linux, ganti path file dengan path Linux, misalnya `/home/user/backups`.
 
 Contoh struktur key:
@@ -58,7 +64,7 @@ Key:    db_backup/nested/dump.sql.gz
 Untuk menampilkan bantuan:
 
 ```powershell
-go run . --help
+go run ./cmd/backup-uploader --help
 ```
 
 ## Build Windows dan Linux
@@ -78,7 +84,7 @@ New-Item -ItemType Directory -Force build | Out-Null
 $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
-go build -o build/backup-uploader-windows-amd64.exe .
+go build -o build/backup-uploader-windows-amd64.exe ./cmd/backup-uploader
 ```
 
 Untuk build Linux x86_64 dari PowerShell:
@@ -88,14 +94,14 @@ New-Item -ItemType Directory -Force build | Out-Null
 $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
-go build -o build/backup-uploader-linux-amd64 .
+go build -o build/backup-uploader-linux-amd64 ./cmd/backup-uploader
 ```
 
 Setelah menyalin binary Linux ke server:
 
 ```bash
 chmod +x backup-uploader-linux-amd64
-./backup-uploader-linux-amd64 --env-file /etc/backup-uploader.env --prefix db_backup upload /path/to/backup-folder
+./backup-uploader-linux-amd64 --env-file /etc/backup-uploader.env upload --prefix db_backup /path/to/backup-folder
 ```
 
 ## Pengujian

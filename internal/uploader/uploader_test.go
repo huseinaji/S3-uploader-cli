@@ -3,6 +3,7 @@ package uploader
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"myapp/cmd/storage"
 )
 
 type fakeStorage struct {
@@ -20,7 +19,7 @@ type fakeStorage struct {
 	existingKeys map[string]bool
 	listCalls    int
 	listPrefix   string
-	objects      []storage.ObjectInfo
+	objects      []ObjectInfo
 	existsErr    error
 	uploadErr    error
 	listErr      error
@@ -28,6 +27,9 @@ type fakeStorage struct {
 	deletedKeys  []string
 	started      chan struct{}
 	release      chan struct{}
+	active       int
+	maxActive    int
+	uploadDelay  time.Duration
 }
 
 func (f *fakeStorage) ObjectExists(_ context.Context, key string) (bool, error) {
@@ -37,6 +39,18 @@ func (f *fakeStorage) ObjectExists(_ context.Context, key string) (bool, error) 
 }
 
 func (f *fakeStorage) Upload(_ context.Context, key, _ string, _ string) error {
+	f.mu.Lock()
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.active--
+		f.mu.Unlock()
+	}()
+
 	if f.started != nil {
 		f.started <- struct{}{}
 		<-f.release
@@ -44,13 +58,16 @@ func (f *fakeStorage) Upload(_ context.Context, key, _ string, _ string) error {
 	if f.uploadErr != nil {
 		return f.uploadErr
 	}
+	if f.uploadDelay > 0 {
+		time.Sleep(f.uploadDelay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.uploadedKeys = append(f.uploadedKeys, key)
 	return nil
 }
 
-func (f *fakeStorage) ListObjects(_ context.Context, prefix string) ([]storage.ObjectInfo, error) {
+func (f *fakeStorage) ListObjects(_ context.Context, prefix string) ([]ObjectInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listCalls++
@@ -68,6 +85,15 @@ func (f *fakeStorage) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
+func testOptions(prefix string) Options {
+	return Options{
+		Prefix:        prefix,
+		Concurrency:   4,
+		Cleanup:       true,
+		RetentionDays: 7,
+	}
+}
+
 func TestUploadUploadsDirectoryContentsUnderPrefix(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "backup-set")
 	if err := os.MkdirAll(filepath.Join(root, "nested"), 0700); err != nil {
@@ -83,7 +109,8 @@ func TestUploadUploadsDirectoryContentsUnderPrefix(t *testing.T) {
 	}
 
 	store := &fakeStorage{}
-	if err := Upload(context.Background(), []string{root}, store, "/db_backup/"); err != nil {
+	options := testOptions("/db_backup/")
+	if err := Upload(context.Background(), []string{root}, store, options); err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
 	got := append([]string(nil), store.uploadedKeys...)
@@ -107,7 +134,7 @@ func TestUploadSkipsExistingObjects(t *testing.T) {
 	}
 
 	store := &fakeStorage{existingKeys: map[string]bool{"backups/present.sql": true}}
-	if err := Upload(context.Background(), files, store, "backups"); err != nil {
+	if err := Upload(context.Background(), files, store, testOptions("backups")); err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
 	if !reflect.DeepEqual(store.uploadedKeys, []string{"backups/new.sql"}) {
@@ -117,20 +144,20 @@ func TestUploadSkipsExistingObjects(t *testing.T) {
 
 func TestUploadRejectsInvalidInputsAndDuplicateKeys(t *testing.T) {
 	t.Run("no paths", func(t *testing.T) {
-		if err := Upload(context.Background(), nil, &fakeStorage{}, "prefix"); err == nil {
+		if err := Upload(context.Background(), nil, &fakeStorage{}, testOptions("prefix")); err == nil {
 			t.Fatal("expected usage error")
 		}
 	})
 
 	t.Run("missing path", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing")
-		if err := Upload(context.Background(), []string{missing}, &fakeStorage{}, "prefix"); err == nil {
+		if err := Upload(context.Background(), []string{missing}, &fakeStorage{}, testOptions("prefix")); err == nil {
 			t.Fatal("expected missing path error")
 		}
 	})
 
 	t.Run("empty directory", func(t *testing.T) {
-		if err := Upload(context.Background(), []string{t.TempDir()}, &fakeStorage{}, "prefix"); err == nil {
+		if err := Upload(context.Background(), []string{t.TempDir()}, &fakeStorage{}, testOptions("prefix")); err == nil {
 			t.Fatal("expected empty directory error")
 		}
 	})
@@ -147,13 +174,29 @@ func TestUploadRejectsInvalidInputsAndDuplicateKeys(t *testing.T) {
 			}
 		}
 		store := &fakeStorage{}
-		if err := Upload(context.Background(), files, store, "prefix"); err == nil {
+		if err := Upload(context.Background(), files, store, testOptions("prefix")); err == nil {
 			t.Fatal("expected duplicate key error")
 		}
 		if len(store.uploadedKeys) != 0 {
 			t.Errorf("uploads started before duplicate check: %v", store.uploadedKeys)
 		}
 	})
+}
+
+func TestUploadCleanupRequiresExplicitNonEmptyPrefix(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "backup.sql")
+	if err := os.WriteFile(file, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &fakeStorage{}
+	options := Options{Prefix: "", Concurrency: 1, Cleanup: true, RetentionDays: 7}
+	if err := Upload(context.Background(), []string{file}, store, options); err == nil {
+		t.Fatal("Upload() error = nil, want empty cleanup prefix error")
+	}
+	if len(store.uploadedKeys) != 0 || store.listCalls != 0 {
+		t.Fatal("upload or cleanup started with an empty cleanup prefix")
+	}
 }
 
 func TestUploadStopsOnErrorsBeforeCleanup(t *testing.T) {
@@ -164,7 +207,7 @@ func TestUploadStopsOnErrorsBeforeCleanup(t *testing.T) {
 
 	t.Run("existence check", func(t *testing.T) {
 		store := &fakeStorage{existsErr: errors.New("S3 unavailable")}
-		if err := Upload(context.Background(), []string{file}, store, "prefix"); err == nil {
+		if err := Upload(context.Background(), []string{file}, store, testOptions("prefix")); err == nil {
 			t.Fatal("expected object check error")
 		}
 		if store.listCalls != 0 || len(store.uploadedKeys) != 0 {
@@ -174,7 +217,7 @@ func TestUploadStopsOnErrorsBeforeCleanup(t *testing.T) {
 
 	t.Run("upload", func(t *testing.T) {
 		store := &fakeStorage{uploadErr: errors.New("upload failed")}
-		if err := Upload(context.Background(), []string{file}, store, "prefix"); err == nil {
+		if err := Upload(context.Background(), []string{file}, store, testOptions("prefix")); err == nil {
 			t.Fatal("expected upload error")
 		}
 		if store.listCalls != 0 {
@@ -184,7 +227,7 @@ func TestUploadStopsOnErrorsBeforeCleanup(t *testing.T) {
 
 	t.Run("cleanup", func(t *testing.T) {
 		store := &fakeStorage{listErr: errors.New("list failed")}
-		if err := Upload(context.Background(), []string{file}, store, "prefix"); err == nil {
+		if err := Upload(context.Background(), []string{file}, store, testOptions("prefix")); err == nil {
 			t.Fatal("expected cleanup/list error")
 		}
 	})
@@ -194,7 +237,7 @@ func TestCleanupOldBackupsDeletesOnlyExpiredObjects(t *testing.T) {
 	old := time.Now().AddDate(0, 0, -8)
 	recent := time.Now().AddDate(0, 0, -2)
 	store := &fakeStorage{
-		objects: []storage.ObjectInfo{
+		objects: []ObjectInfo{
 			{Key: "backups/old.sql", LastModified: &old},
 			{Key: "backups/recent.sql", LastModified: &recent},
 			{Key: "backups/unknown-date.sql"},
@@ -233,7 +276,7 @@ func TestCleanupOldBackupsValidatesAndPropagatesErrors(t *testing.T) {
 	t.Run("delete failure", func(t *testing.T) {
 		old := time.Now().AddDate(0, 0, -8)
 		store := &fakeStorage{
-			objects:   []storage.ObjectInfo{{Key: "backups/old.sql", LastModified: &old}},
+			objects:   []ObjectInfo{{Key: "backups/old.sql", LastModified: &old}},
 			deleteErr: errors.New("delete failed"),
 		}
 		if err := CleanupOldBackups(context.Background(), store, "backups", 7); err == nil {
@@ -253,7 +296,8 @@ func TestUploadRunsUploadsConcurrently(t *testing.T) {
 
 	store := &fakeStorage{started: make(chan struct{}, len(files)), release: make(chan struct{})}
 	result := make(chan error, 1)
-	go func() { result <- Upload(context.Background(), files, store, "prefix") }()
+	options := Options{Prefix: "prefix", Concurrency: 2}
+	go func() { result <- Upload(context.Background(), files, store, options) }()
 
 	for range files {
 		select {
@@ -271,5 +315,25 @@ func TestUploadRunsUploadsConcurrently(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Upload() did not finish")
+	}
+}
+
+func TestUploadHonorsConcurrencyLimit(t *testing.T) {
+	dir := t.TempDir()
+	files := make([]string, 6)
+	for i := range files {
+		files[i] = filepath.Join(dir, fmt.Sprintf("file-%d", i))
+		if err := os.WriteFile(files[i], []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store := &fakeStorage{uploadDelay: 10 * time.Millisecond}
+	options := Options{Prefix: "prefix", Concurrency: 2}
+	if err := Upload(context.Background(), files, store, options); err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	if store.maxActive != options.Concurrency {
+		t.Errorf("maximum concurrent uploads = %d, want %d", store.maxActive, options.Concurrency)
 	}
 }

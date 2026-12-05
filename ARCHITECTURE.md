@@ -1,113 +1,83 @@
 # Architecture
 
-## Overview
-
-The project is a Go CLI organized into three layers:
+## Package layout
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| CLI | `main.go` | Parse arguments, validate the command, and load the environment file. |
-| Upload service | `cmd/uploader/uploader.go` | Discover files, map them to object keys, upload concurrently, and clean up expired objects. |
-| S3 storage | `cmd/storage/s3.go` | Configure the S3 client and implement object operations. |
+| Executable | `cmd/backup-uploader/main.go` | Handle process signals and exit status. |
+| CLI | `internal/cli/` | Define Cobra commands, flags, configuration loading, and dependency wiring. |
+| Use case | `internal/uploader/` | Discover files, build object keys, coordinate bounded uploads, and optionally clean up old objects. |
+| Storage adapter | `internal/storage/` | Translate the storage interface to AWS SDK for Go v2 operations. |
 
-The upload service depends on a storage interface rather than directly on the
-AWS SDK. This lets its behavior be tested with an in-memory fake storage.
+The uploader owns the `Storage` interface it needs. The S3 adapter implements
+that interface, and CLI wiring connects the concrete adapter to the use case.
+Tests can inject a fake adapter without an S3 connection.
 
-## Current CLI execution
-
-```mermaid
-flowchart TD
-    A["User runs backup-uploader"] --> B["main.main"]
-    B --> C["execute parses --env-file"]
-    C --> D{"Help requested?"}
-    D -- Yes --> E["Print usage and exit"]
-    D -- No --> F{"Command is upload and paths supplied?"}
-    F -- No --> G["Return validation error"]
-    F -- Yes --> H["godotenv.Load(env-file)"]
-    H --> I{"Environment file loaded?"}
-    I -- No --> J["Return error"]
-    I -- Yes --> K["Return success"]
-```
-
-**Current implementation note:** `execute` currently returns after loading the
-environment file. The calls to create the S3 client and invoke the upload
-service are commented out in `main.go`. Therefore, running the CLI does not
-currently upload files, even though the service and storage layers are
-implemented. The `--prefix` flag is also shown in the usage text but is not
-currently registered by the CLI.
-
-## Upload service flow
-
-The following describes the behavior implemented by `uploader.Upload` when it
-is called with a storage implementation:
+## Runtime flow
 
 ```mermaid
 flowchart TD
-    A["Input paths, storage, and prefix"] --> B["collectUploadFiles"]
-    B --> C{"Regular files found?"}
-    C -- No --> X["Return error"]
-    C -- Yes --> D["Build object keys and file metadata"]
-    D --> E{"Duplicate object keys?"}
-    E -- Yes --> X
-    E -- No --> F["Start one goroutine per file"]
-    F --> G["Check ObjectExists"]
-    G --> H{"Object already exists?"}
-    H -- Yes --> I["Skip upload"]
-    H -- No --> J["Upload file"]
-    G --> K{"Storage error?"}
-    J --> K
-    I --> L["Wait for all workers"]
-    K -- Yes --> L
-    K -- No --> L
-    L --> M{"Any upload/check errors?"}
-    M -- Yes --> X
-    M -- No --> N["List objects under prefix"]
-    N --> Q{"Listing succeeded?"}
-    Q -- No --> X
-    Q -- Yes --> O["Delete objects older than 7 days"]
-    O --> R{"Deletion succeeded?"}
-    R -- No --> X
-    R -- Yes --> P["Return success"]
+    A["User runs backup-uploader"] --> B["main: create interrupt-aware context"]
+    B --> C["Cobra root command"]
+    C --> D{"upload command and paths valid?"}
+    D -- No --> E["Show help or return argument error"]
+    D -- Yes --> F["Load --env-file"]
+    F --> G["Build storage config from environment"]
+    G --> H["Create S3Storage"]
+    H --> I["Call uploader.Upload"]
+    I --> J["Discover files and validate object keys"]
+    J --> K["Run bounded upload workers"]
+    K --> L{"All uploads successful?"}
+    L -- No --> M["Return error to CLI"]
+    L -- Yes --> N{"--cleanup enabled?"}
+    N -- No --> O["Return success"]
+    N -- Yes --> P["List and delete expired objects in prefix"]
+    P --> O
 ```
 
-### File and key mapping
+`main` owns process concerns only. Cobra validates command arguments and flags;
+the CLI then loads configuration, constructs the adapter, and invokes the
+upload use case. Errors propagate back to `main`, which prints them to stderr
+and exits with a non-zero status.
 
-- A file passed directly is stored using its base name.
-- A directory is traversed recursively; its contents keep their relative paths,
-  but the selected directory's own name is omitted.
-- The optional prefix is prepended to each relative path.
-- MIME type is detected from the file extension. Unknown extensions use
-  `application/octet-stream`.
-- If multiple inputs produce the same object key, the service returns an error
-  before starting uploads.
-- Cleanup runs only after every existence check and upload succeeds. Objects
-  without a modification time are retained.
-- Listing or deleting objects during cleanup can also return an error.
+## Upload flow
 
-For example, uploading `backup-set/nested/dump.sql` with prefix `db_backup`
-produces the key `db_backup/nested/dump.sql`.
+1. `collectUploadFiles` accepts regular files and recursively walks directories.
+   The selected directory name is omitted from object keys.
+2. The uploader adds the normalized prefix, detects duplicate keys, and
+   determines MIME types.
+3. A bounded worker pool checks each key with `ObjectExists` and uploads only
+   missing objects. The default concurrency is four and can be changed with
+   `--concurrency`.
+4. Cleanup runs only when explicitly requested with `--cleanup`. It requires
+   a non-empty prefix and deletes objects older than `--retention-days`
+   (default seven days).
 
-## Storage and configuration
+Example: `backup-set/nested/dump.sql` with prefix `db_backup` maps to
+`db_backup/nested/dump.sql`.
 
-`S3Storage` implements the uploader's storage interface using AWS SDK for Go
-v2:
+## S3 adapter and configuration
 
-| Interface operation | S3 operation |
+| Storage interface method | S3 operation |
 | --- | --- |
 | `ObjectExists` | `HeadObject` |
 | `Upload` | `PutObject` |
 | `ListObjects` | Paginated `ListObjectsV2` |
 | `DeleteObject` | `DeleteObject` |
 
-The client loads AWS configuration through the SDK's default configuration
-chain. `AWS_BUCKET` is required. `AWS_ENDPOINT_URL_S3` can provide a custom
-S3-compatible endpoint; path-style addressing is enabled for that compatibility.
-The CLI loads the configured environment file with `godotenv` before any
-potential S3 initialization.
+The CLI loads credentials and settings from the configured environment file.
+`AWS_BUCKET` is required; `AWS_ENDPOINT_URL_S3` is optional for S3-compatible
+providers. The AWS SDK loads region and credentials through its default
+configuration chain.
 
-## Tests
+## Tests and current limits
 
-Uploader tests use a fake implementation of the storage interface to cover
-key mapping, skipping existing objects, concurrency, error handling, and
-retention cleanup without making network calls. Storage tests use a small fake
-S3 API for object-existence behavior.
+CLI tests inject storage and upload dependencies. Uploader tests use fake
+storage to cover key mapping, duplicate inputs, skip behavior, errors,
+concurrency, and cleanup. Storage tests exercise API request behavior through a
+fake S3 client.
+
+Uploads currently use a single `PutObject`; multipart upload is not yet
+implemented for very large files. File discovery and cleanup listing also
+materialize results in memory, so extremely large datasets may need streaming
+in a future iteration.

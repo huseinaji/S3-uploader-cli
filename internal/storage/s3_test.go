@@ -10,9 +10,10 @@ import (
 )
 
 type headObjectTestAPI struct {
-	err    error
-	bucket string
-	key    string
+	err        error
+	bucket     string
+	key        string
+	listPrefix string
 }
 
 func (a *headObjectTestAPI) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
@@ -32,8 +33,11 @@ func (a *headObjectTestAPI) HeadObject(_ context.Context, input *s3.HeadObjectIn
 	return &s3.HeadObjectOutput{}, nil
 }
 
-func (a *headObjectTestAPI) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
-	panic("unexpected ListObjectsV2 call")
+func (a *headObjectTestAPI) ListObjectsV2(_ context.Context, input *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	if input.Prefix != nil {
+		a.listPrefix = *input.Prefix
+	}
+	return &s3.ListObjectsV2Output{}, nil
 }
 
 func (a *headObjectTestAPI) DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
@@ -81,5 +85,17 @@ func TestObjectExistsPropagatesUnexpectedErrors(t *testing.T) {
 	}
 	if exists {
 		t.Fatal("ObjectExists() = true, want false on unexpected error")
+	}
+}
+
+func TestListObjectsWithEmptyPrefixListsRootKeys(t *testing.T) {
+	api := &headObjectTestAPI{}
+	store := &S3Storage{api: api, bucket: "backups"}
+
+	if _, err := store.ListObjects(context.Background(), ""); err != nil {
+		t.Fatalf("ListObjects() error = %v", err)
+	}
+	if api.listPrefix != "" {
+		t.Errorf("ListObjects() prefix = %q, want empty prefix", api.listPrefix)
 	}
 }
